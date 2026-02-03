@@ -16,6 +16,9 @@ const SESSION_FILE = "./.session";
 // Performance settings
 const PARALLEL_DOWNLOADS = parseInt(process.env.PARALLEL_DOWNLOADS || "5");
 
+// Filter settings
+const SKIP_PHOTO_ONLY_POSTS = process.env.SKIP_PHOTO_ONLY_POSTS === "true";
+
 interface MediaFile {
   type: "photo" | "document" | "video" | "audio" | "sticker" | "animation";
   filename: string;
@@ -175,8 +178,8 @@ async function getMediaInfo(
         type = "audio";
       }
       if (attr instanceof Api.DocumentAttributeSticker) {
-        filename = `sticker_${message.id}.webp`;
-        type = "sticker";
+        // Skip stickers
+        return null;
       }
       if (attr instanceof Api.DocumentAttributeAnimated) {
         filename = `animation_${message.id}.gif`;
@@ -428,8 +431,29 @@ async function main() {
     return;
   }
 
+  // Filter out photo-only posts if requested
+  let filteredPostGroups = Array.from(postGroups.values());
+  if (SKIP_PHOTO_ONLY_POSTS) {
+    const originalCount = filteredPostGroups.length;
+    filteredPostGroups = filteredPostGroups.filter((group) =>
+      group.files.some((f) => f.type !== "photo")
+    );
+    const skippedCount = originalCount - filteredPostGroups.length;
+    if (skippedCount > 0) {
+      console.log(
+        `Skipped ${skippedCount} photo-only posts (SKIP_PHOTO_ONLY_POSTS=true)\n`
+      );
+    }
+  }
+
+  if (filteredPostGroups.length === 0) {
+    console.log("No files to download after filtering.");
+    await client.disconnect();
+    return;
+  }
+
   // Create metadata file BEFORE downloading
-  const metadata: MetadataEntry[] = Array.from(postGroups.values())
+  const metadata: MetadataEntry[] = filteredPostGroups
     .sort((a, b) => a.date.getTime() - b.date.getTime())
     .map((group) => ({
       messageIds: group.messageIds.sort((a, b) => a - b),
@@ -473,7 +497,7 @@ async function main() {
   }
 
   // Create download tasks
-  for (const postGroup of postGroups.values()) {
+  for (const postGroup of filteredPostGroups) {
     for (const file of postGroup.files) {
       const msg = messages.get(file.messageId);
       if (msg) {
@@ -583,7 +607,7 @@ async function main() {
 
   // Ask for confirmation
   const confirm = await prompt(
-    `Download all ${tasks.length} files from ${postGroups.size} posts? (y/n): `
+    `Download all ${tasks.length} files from ${filteredPostGroups.length} posts? (y/n): `
   );
   if (confirm.toLowerCase() !== "y") {
     console.log("Cancelled.");
@@ -605,7 +629,7 @@ async function main() {
   const elapsed = (Date.now() - startTime) / 1000;
 
   console.log("\n\n========== Summary ==========");
-  console.log(`Total posts: ${postGroups.size}`);
+  console.log(`Total posts: ${filteredPostGroups.length}`);
   console.log(`Total files: ${tasks.length}`);
   console.log(`Downloaded: ${results.downloaded}`);
   console.log(`Skipped (already exists): ${results.skipped}`);
