@@ -1,0 +1,23 @@
+{
+  "name": "tg-manager",
+  "version": "1.0.0",
+  "description": "Download and upload all files from a Telegram channel",
+  "main": "dist/download.js",
+  "scripts": {
+    "build": "tsc",
+    "download": "ts-node src/download.ts",
+    "download:build": "npm run build && node dist/download.js",
+    "upload": "ts-node src/upload.ts",
+    "upload:build": "npm run build && node dist/upload.js"
+  },
+  "dependencies": {
+    "telegram": "^2.22.2",
+    "input": "^1.0.1",
+    "dotenv": "^16.4.5"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "typescript": "^5.3.3",
+    "ts-node": "^10.9.2"
+  }
+}
