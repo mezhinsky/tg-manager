@@ -19,6 +19,9 @@ const PARALLEL_DOWNLOADS = parseInt(process.env.PARALLEL_DOWNLOADS || "5");
 // Filter settings
 const SKIP_PHOTO_ONLY_POSTS = process.env.SKIP_PHOTO_ONLY_POSTS === "true";
 
+// Sync settings
+const SYNC_MODE = process.env.SYNC_MODE === "true";
+
 interface MediaFile {
   type: "photo" | "document" | "video" | "audio" | "sticker" | "animation";
   filename: string;
@@ -83,6 +86,37 @@ function saveSession(session: string): void {
   fs.writeFileSync(SESSION_FILE, session);
 }
 
+function loadExistingMetadata(downloadDir: string): {
+  metadata: MetadataEntry[];
+  lastMessageId: number;
+} {
+  const metadataPath = path.join(downloadDir, "metadata.json");
+
+  if (!fs.existsSync(metadataPath)) {
+    return { metadata: [], lastMessageId: 0 };
+  }
+
+  try {
+    const content = fs.readFileSync(metadataPath, "utf-8");
+    const metadata: MetadataEntry[] = JSON.parse(content);
+
+    // Find the highest message ID from existing metadata
+    let lastMessageId = 0;
+    for (const entry of metadata) {
+      for (const msgId of entry.messageIds) {
+        if (msgId > lastMessageId) {
+          lastMessageId = msgId;
+        }
+      }
+    }
+
+    return { metadata, lastMessageId };
+  } catch (err) {
+    console.warn("Warning: Could not read existing metadata.json, starting fresh");
+    return { metadata: [], lastMessageId: 0 };
+  }
+}
+
 function createReadlineInterface(): readline.Interface {
   return readline.createInterface({
     input: process.stdin,
@@ -107,8 +141,8 @@ function sanitizeFilename(filename: string): string {
 function formatBytes(bytes: number): string {
   if (bytes === 0) return "0 B";
   const k = 1024;
-  const sizes = ["B", "KB", "MB", "GB"];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
+  const sizes = ["B", "KB", "MB", "GB", "TB", "PB"];
+  const i = Math.min(Math.floor(Math.log(bytes) / Math.log(k)), sizes.length - 1);
   return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + " " + sizes[i];
 }
 
@@ -187,10 +221,20 @@ async function getMediaInfo(
       }
     }
 
+    // Convert BigInteger to number safely
+    let fileSize = 0;
+    try {
+      fileSize = typeof doc.size === "number"
+        ? doc.size
+        : parseInt(doc.size.toString(), 10);
+    } catch {
+      fileSize = 0;
+    }
+
     return {
       type,
       filename: sanitizeFilename(filename),
-      size: Number(doc.size),
+      size: fileSize,
     };
   }
 
@@ -355,21 +399,44 @@ async function main() {
 
   console.log(`Channel found: ${(entity as any).title || CHANNEL}\n`);
 
-  // Collect all messages with media and group them
-  console.log("Scanning channel for files...");
+  // Load existing metadata if in sync mode
+  let existingMetadata: MetadataEntry[] = [];
+  let lastMessageId = 0;
+  let existingGroupIds = new Set<string>();
 
+  if (SYNC_MODE) {
+    const loaded = loadExistingMetadata(DOWNLOAD_DIR);
+    existingMetadata = loaded.metadata;
+    lastMessageId = loaded.lastMessageId;
+    existingGroupIds = new Set(existingMetadata.map((e) => e.groupId));
+
+    if (lastMessageId > 0) {
+      console.log(`📁 Sync mode: Found existing metadata with ${existingMetadata.length} posts`);
+      console.log(`📌 Last message ID: ${lastMessageId}`);
+      console.log(`🔄 Scanning for new messages...\n`);
+    } else {
+      console.log(`📁 Sync mode: No existing metadata found, downloading all\n`);
+    }
+  } else {
+    console.log("Scanning channel for files...\n");
+  }
+
+  // Collect all messages with media and group them
   const postGroups = new Map<string, PostGroup>();
   let offsetId = 0;
   const limit = 100;
   let totalMediaCount = 0;
+  let scannedCount = 0;
 
   while (true) {
     const messages = await client.getMessages(entity, {
       limit,
       offsetId,
+      minId: SYNC_MODE ? lastMessageId : undefined,
     });
 
     if (messages.length === 0) break;
+    scannedCount += messages.length;
 
     for (const msg of messages) {
       if (msg.media) {
@@ -419,14 +486,20 @@ async function main() {
 
     offsetId = messages[messages.length - 1].id;
     process.stdout.write(
-      `\r  Scanned... Found ${totalMediaCount} files in ${postGroups.size} posts`
+      `\r  Scanned ${scannedCount} messages... Found ${totalMediaCount} new files in ${postGroups.size} new posts`
     );
   }
 
-  console.log(`\n\nFound ${totalMediaCount} files in ${postGroups.size} posts.\n`);
+  console.log(
+    `\n\n${SYNC_MODE ? "📊 New content: " : ""}Found ${totalMediaCount} files in ${postGroups.size} posts.\n`
+  );
 
   if (totalMediaCount === 0) {
-    console.log("No files found in this channel.");
+    if (SYNC_MODE) {
+      console.log("✅ Channel is up to date! No new files to download.");
+    } else {
+      console.log("No files found in this channel.");
+    }
     await client.disconnect();
     return;
   }
@@ -453,7 +526,7 @@ async function main() {
   }
 
   // Create metadata file BEFORE downloading
-  const metadata: MetadataEntry[] = filteredPostGroups
+  const newMetadata: MetadataEntry[] = filteredPostGroups
     .sort((a, b) => a.date.getTime() - b.date.getTime())
     .map((group) => ({
       messageIds: group.messageIds.sort((a, b) => a - b),
@@ -467,6 +540,20 @@ async function main() {
         messageId: f.messageId,
       })),
     }));
+
+  // Merge with existing metadata if in sync mode
+  let metadata: MetadataEntry[];
+  if (SYNC_MODE && existingMetadata.length > 0) {
+    // Combine existing and new metadata, sort by date
+    metadata = [...existingMetadata, ...newMetadata].sort(
+      (a, b) => new Date(a.date).getTime() - new Date(b.date).getTime()
+    );
+    console.log(
+      `📝 Merged metadata: ${existingMetadata.length} existing + ${newMetadata.length} new = ${metadata.length} total posts\n`
+    );
+  } else {
+    metadata = newMetadata;
+  }
 
   const metadataPath = path.join(DOWNLOAD_DIR, "metadata.json");
   fs.writeFileSync(metadataPath, JSON.stringify(metadata, null, 2), "utf-8");
@@ -483,6 +570,7 @@ async function main() {
     const msgs = await client.getMessages(entity, {
       limit,
       offsetId,
+      minId: SYNC_MODE ? lastMessageId : undefined,
     });
 
     if (msgs.length === 0) break;
@@ -523,6 +611,17 @@ async function main() {
 
   // Average photo size estimation (in bytes)
   const AVG_PHOTO_SIZE = 1.5 * 1024 * 1024; // 1.5 MB per photo
+
+  // Debug: check if sizes are being read correctly
+  let debugSampleSizes = [];
+  for (const task of tasks.slice(0, 5)) {
+    debugSampleSizes.push(`${task.filename}: ${task.size} bytes (${formatBytes(task.size)})`);
+  }
+  if (debugSampleSizes.length > 0) {
+    console.log("Sample file sizes (first 5):");
+    debugSampleSizes.forEach(s => console.log(`  ${s}`));
+    console.log();
+  }
 
   for (const task of tasks) {
     const fileType = task.filename.startsWith("photo_")

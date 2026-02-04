@@ -16,6 +16,10 @@ const SESSION_FILE = "./.session";
 // Upload delay to avoid flood limits (in milliseconds)
 const UPLOAD_DELAY = parseInt(process.env.UPLOAD_DELAY || "2000");
 
+// Batch upload settings
+const UPLOAD_BATCH_SIZE = parseInt(process.env.UPLOAD_BATCH_SIZE || "50");
+const UPLOAD_BREAK_TIME = parseInt(process.env.UPLOAD_BREAK_TIME || "600"); // in seconds
+
 interface MetadataEntry {
   messageIds: number[];
   groupId: string;
@@ -63,6 +67,21 @@ async function prompt(question: string): Promise<string> {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function sleepWithCountdown(seconds: number, reason: string): Promise<void> {
+  console.log(`\n⏸️  ${reason}`);
+
+  for (let remaining = seconds; remaining > 0; remaining--) {
+    const minutes = Math.floor(remaining / 60);
+    const secs = remaining % 60;
+    const timeStr = `${minutes}:${secs.toString().padStart(2, '0')}`;
+
+    process.stdout.write(`\r⏱️  Resuming in: ${timeStr} `);
+    await sleep(1000);
+  }
+
+  process.stdout.write('\r✅ Resuming upload...                \n\n');
 }
 
 async function uploadPost(
@@ -220,7 +239,9 @@ async function main() {
   }
 
   console.log("\nStarting upload...");
-  console.log(`Delay between uploads: ${UPLOAD_DELAY}ms\n`);
+  console.log(`Delay between uploads: ${UPLOAD_DELAY}ms`);
+  console.log(`Batch size: ${UPLOAD_BATCH_SIZE} posts`);
+  console.log(`Break time: ${UPLOAD_BREAK_TIME}s (${Math.floor(UPLOAD_BREAK_TIME / 60)} minutes)\n`);
 
   // Upload posts in order (oldest first, same as metadata order)
   let uploaded = 0;
@@ -228,7 +249,11 @@ async function main() {
 
   for (let i = 0; i < metadata.length; i++) {
     const post = metadata[i];
-    console.log(`\nProgress: ${i + 1}/${metadata.length}`);
+    const postsInCurrentBatch = (i % UPLOAD_BATCH_SIZE) + 1;
+    const currentBatch = Math.floor(i / UPLOAD_BATCH_SIZE) + 1;
+    const totalBatches = Math.ceil(metadata.length / UPLOAD_BATCH_SIZE);
+
+    console.log(`\nBatch ${currentBatch}/${totalBatches} | Post ${postsInCurrentBatch}/${Math.min(UPLOAD_BATCH_SIZE, metadata.length - (currentBatch - 1) * UPLOAD_BATCH_SIZE)} | Total: ${i + 1}/${metadata.length}`);
 
     try {
       await uploadPost(client, entity, post, DOWNLOAD_DIR);
@@ -236,6 +261,15 @@ async function main() {
     } catch (err) {
       console.error(`Failed to upload post ${post.groupId}:`, err);
       failed++;
+    }
+
+    // Take a break after every UPLOAD_BATCH_SIZE posts (but not after the last post)
+    if ((i + 1) % UPLOAD_BATCH_SIZE === 0 && (i + 1) < metadata.length) {
+      const remainingPosts = metadata.length - (i + 1);
+      await sleepWithCountdown(
+        UPLOAD_BREAK_TIME,
+        `Batch ${currentBatch} complete! Taking a break. (${remainingPosts} posts remaining)`
+      );
     }
   }
 
