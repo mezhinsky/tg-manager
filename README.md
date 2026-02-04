@@ -248,6 +248,159 @@ SYNC_MODE=true
 
 **Важно:** Sync mode НЕ обнаруживает удаленные или отредактированные посты, только новые.
 
+## Автоматизация с Cron
+
+### Автоматическая синхронизация каждый день
+
+Скрипт `sync.sh` автоматически:
+1. Скачивает новые посты (sync mode)
+2. Загружает их в ваш канал
+3. Ведет логи
+
+#### Подготовка:
+
+**1. Первый запуск (для сохранения сессии):**
+```bash
+# На Raspberry Pi
+cd ~/tg_downloader
+
+# Установить зависимости
+npm install
+npm run build
+
+# Первый запуск для сохранения сессии Telegram
+npm run download
+# Введите номер телефона и код подтверждения
+
+# Первый раз загрузите в канал
+npm run upload
+```
+
+**2. Настроить переменные в .env:**
+```bash
+nano .env
+```
+
+Убедитесь что указаны:
+```env
+SYNC_MODE=true
+TARGET_CHANNEL=@mychannel
+DOWNLOAD_DIR=./downloads
+```
+
+**3. Протестировать скрипт синхронизации:**
+```bash
+./sync.sh
+```
+
+Проверьте логи:
+```bash
+cat logs/sync_*.log | tail -50
+```
+
+#### Настройка Crontab:
+
+**1. Открыть crontab:**
+```bash
+crontab -e
+```
+
+**2. Добавить задания:**
+
+```bash
+# Синхронизация каждый день в 3:00 ночи
+0 3 * * * cd /home/pi/tg_downloader && ./sync.sh
+
+# Или каждые 6 часов
+0 */6 * * * cd /home/pi/tg_downloader && ./sync.sh
+
+# Или каждую ночь в 2:00 с перенаправлением вывода
+0 2 * * * cd /home/pi/tg_downloader && ./sync.sh >> /home/pi/tg_downloader/logs/cron.log 2>&1
+```
+
+**Примеры расписаний:**
+
+| Расписание | Описание |
+|------------|----------|
+| `0 3 * * *` | Каждый день в 3:00 |
+| `0 */6 * * *` | Каждые 6 часов |
+| `0 2 * * 1` | Каждый понедельник в 2:00 |
+| `*/30 * * * *` | Каждые 30 минут |
+
+**3. Проверить что cron работает:**
+```bash
+# Посмотреть текущие задания
+crontab -l
+
+# Посмотреть логи cron
+grep CRON /var/log/syslog | tail -20
+
+# Посмотреть логи синхронизации
+ls -lt logs/sync_*.log | head -5
+tail -f logs/sync_*.log
+```
+
+#### Структура логов:
+
+```
+logs/
+├── sync_20240115_030001.log
+├── sync_20240116_030001.log
+├── sync_20240117_030001.log
+└── cron.log
+```
+
+Старые логи автоматически удаляются через 30 дней.
+
+#### Мониторинг:
+
+**Создать простой дашборд:**
+```bash
+# Создать скрипт status.sh
+cat > status.sh << 'EOF'
+#!/bin/bash
+echo "=== Telegram Sync Status ==="
+echo "Last 3 syncs:"
+ls -lt logs/sync_*.log | head -3 | awk '{print $6, $7, $8, $9}'
+echo ""
+echo "Last sync result:"
+tail -20 logs/sync_*.log | grep -E "(Starting|completed|Failed|New posts)"
+EOF
+
+chmod +x status.sh
+./status.sh
+```
+
+**Отправка уведомлений при ошибках (опционально):**
+
+Установить почту:
+```bash
+sudo apt install mailutils
+```
+
+Изменить crontab:
+```bash
+MAILTO=your@email.com
+0 3 * * * cd /home/pi/tg_downloader && ./sync.sh || echo "Sync failed!" | mail -s "TG Sync Error" your@email.com
+```
+
+### Использование с tmux (для ручного запуска):
+
+```bash
+# Создать сессию для мониторинга
+tmux new -s tg-monitor
+
+# Запустить sync в цикле с задержкой
+while true; do
+    ./sync.sh
+    echo "Sleeping for 6 hours..."
+    sleep 21600  # 6 hours
+done
+
+# Отключиться: Ctrl+B, затем D
+# Подключиться: tmux attach -t tg-monitor
+```
+
 ## Troubleshooting
 
 ### "Flood wait" при загрузке

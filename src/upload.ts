@@ -33,6 +33,14 @@ interface MetadataEntry {
   }>;
 }
 
+interface UploadState {
+  uploadedPosts: {
+    groupId: string;
+    uploadedAt: string;
+  }[];
+  lastUploadDate: string;
+}
+
 function loadSession(): string {
   try {
     if (fs.existsSync(SESSION_FILE)) {
@@ -46,6 +54,33 @@ function loadSession(): string {
 
 function saveSession(session: string): void {
   fs.writeFileSync(SESSION_FILE, session);
+}
+
+function loadUploadState(downloadDir: string): UploadState {
+  const statePath = path.join(downloadDir, "upload_state.json");
+
+  if (!fs.existsSync(statePath)) {
+    return {
+      uploadedPosts: [],
+      lastUploadDate: "",
+    };
+  }
+
+  try {
+    const content = fs.readFileSync(statePath, "utf-8");
+    return JSON.parse(content);
+  } catch (err) {
+    console.warn("Warning: Could not read upload_state.json, starting fresh");
+    return {
+      uploadedPosts: [],
+      lastUploadDate: "",
+    };
+  }
+}
+
+function saveUploadState(downloadDir: string, state: UploadState): void {
+  const statePath = path.join(downloadDir, "upload_state.json");
+  fs.writeFileSync(statePath, JSON.stringify(state, null, 2), "utf-8");
 }
 
 function createReadlineInterface(): readline.Interface {
@@ -227,9 +262,33 @@ async function main() {
 
   console.log(`Channel found: ${(entity as any).title || TARGET_CHANNEL}\n`);
 
+  // Load upload state to skip already uploaded posts
+  const uploadState = loadUploadState(DOWNLOAD_DIR);
+  const uploadedGroupIds = new Set(
+    uploadState.uploadedPosts.map((p) => p.groupId)
+  );
+
+  // Filter out already uploaded posts
+  const postsToUpload = metadata.filter(
+    (post) => !uploadedGroupIds.has(post.groupId)
+  );
+
+  if (uploadedGroupIds.size > 0) {
+    console.log(
+      `📦 Found ${uploadedGroupIds.size} already uploaded posts (will be skipped)`
+    );
+    console.log(`📤 New posts to upload: ${postsToUpload.length}\n`);
+  }
+
+  if (postsToUpload.length === 0) {
+    console.log("✅ All posts are already uploaded! Nothing to do.");
+    await client.disconnect();
+    return;
+  }
+
   // Ask for confirmation
   const confirm = await prompt(
-    `Upload ${metadata.length} posts to "${(entity as any).title || TARGET_CHANNEL}"? (y/n): `
+    `Upload ${postsToUpload.length} new posts to "${(entity as any).title || TARGET_CHANNEL}"? (y/n): `
   );
 
   if (confirm.toLowerCase() !== "y") {
@@ -247,25 +306,35 @@ async function main() {
   let uploaded = 0;
   let failed = 0;
 
-  for (let i = 0; i < metadata.length; i++) {
-    const post = metadata[i];
+  for (let i = 0; i < postsToUpload.length; i++) {
+    const post = postsToUpload[i];
     const postsInCurrentBatch = (i % UPLOAD_BATCH_SIZE) + 1;
     const currentBatch = Math.floor(i / UPLOAD_BATCH_SIZE) + 1;
-    const totalBatches = Math.ceil(metadata.length / UPLOAD_BATCH_SIZE);
+    const totalBatches = Math.ceil(postsToUpload.length / UPLOAD_BATCH_SIZE);
 
-    console.log(`\nBatch ${currentBatch}/${totalBatches} | Post ${postsInCurrentBatch}/${Math.min(UPLOAD_BATCH_SIZE, metadata.length - (currentBatch - 1) * UPLOAD_BATCH_SIZE)} | Total: ${i + 1}/${metadata.length}`);
+    console.log(`\nBatch ${currentBatch}/${totalBatches} | Post ${postsInCurrentBatch}/${Math.min(UPLOAD_BATCH_SIZE, postsToUpload.length - (currentBatch - 1) * UPLOAD_BATCH_SIZE)} | Total: ${i + 1}/${postsToUpload.length}`);
 
     try {
       await uploadPost(client, entity, post, DOWNLOAD_DIR);
       uploaded++;
+
+      // Add to upload state after successful upload
+      uploadState.uploadedPosts.push({
+        groupId: post.groupId,
+        uploadedAt: new Date().toISOString(),
+      });
+      uploadState.lastUploadDate = new Date().toISOString();
+
+      // Save state after each successful upload (in case of interruption)
+      saveUploadState(DOWNLOAD_DIR, uploadState);
     } catch (err) {
       console.error(`Failed to upload post ${post.groupId}:`, err);
       failed++;
     }
 
     // Take a break after every UPLOAD_BATCH_SIZE posts (but not after the last post)
-    if ((i + 1) % UPLOAD_BATCH_SIZE === 0 && (i + 1) < metadata.length) {
-      const remainingPosts = metadata.length - (i + 1);
+    if ((i + 1) % UPLOAD_BATCH_SIZE === 0 && (i + 1) < postsToUpload.length) {
+      const remainingPosts = postsToUpload.length - (i + 1);
       await sleepWithCountdown(
         UPLOAD_BREAK_TIME,
         `Batch ${currentBatch} complete! Taking a break. (${remainingPosts} posts remaining)`
@@ -274,8 +343,9 @@ async function main() {
   }
 
   console.log("\n\n========== Summary ==========");
-  console.log(`Total posts: ${metadata.length}`);
-  console.log(`Uploaded: ${uploaded}`);
+  console.log(`Total posts in metadata: ${metadata.length}`);
+  console.log(`Already uploaded (skipped): ${uploadedGroupIds.size}`);
+  console.log(`Newly uploaded: ${uploaded}`);
   console.log(`Failed: ${failed}`);
 
   await client.disconnect();
